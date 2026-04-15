@@ -70,7 +70,7 @@ def get_headers( csv_path ):
         return f.readline().rstrip( "\r\n" ).split( "\t" ) ;
 
 def table_name( csv_path ):
-    return os.path.splitext( os.path.basename( csv_path ) )[0] ;
+    return os.path.splitext( os.path.basename( csv_path ) )[0].lower() ;
 
 def unique_cols( table, headers ):
     """Return the column(s) that form the unique key for this table."""
