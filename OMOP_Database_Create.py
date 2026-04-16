@@ -163,17 +163,23 @@ def open_connection( adapter, args ):
     return conn ;
 
 def create_cdm_schema( conn, adapter ):
-    """Create OMOP CDM 5.4 tables (20 tables) + indexes directly.
+    """Create OMOP CDM 5.4 tables (38 tables per spec) + indexes directly.
 
     Groups:
-      Core            : person, observation_period, visit_occurrence
+      Core            : person, observation_period, visit_occurrence, visit_detail
       Clinical events : condition_occurrence, drug_exposure, measurement,
                         procedure_occurrence, observation, device_exposure, death
+      Specimen / links: specimen, fact_relationship
       Supporting      : location, care_site, provider
       Notes           : note, note_nlp
+      Health economics: payer_plan_period, cost
       ETL             : source_to_concept_map
-      Vocabulary/meta : vocabulary, cdm_source
-      Derived eras    : drug_era, condition_era
+      Vocabulary/meta : vocabulary, cdm_source, metadata
+      Derived eras    : drug_era, dose_era, condition_era
+      Episodes (5.4)  : episode, episode_event
+      Cohort          : cohort
+    DATETIME columns are substituted per adapter (DATETIME for SQLite, TIMESTAMP for PG).
+    BIGINT is used directly -- SQLite maps it to INTEGER affinity, PG uses native 64-bit.
     """
     sql = """
 -- OMOP CDM 5.4 Schema
@@ -226,9 +232,35 @@ CREATE TABLE IF NOT EXISTS visit_occurrence (
     visit_source_value            VARCHAR(50)   NULL,
     visit_source_concept_id       INTEGER       NULL,
     admitted_from_concept_id      INTEGER       NULL,
+    admitted_from_source_value    VARCHAR(50)   NULL,
     discharged_to_concept_id      INTEGER       NULL,
+    discharged_to_source_value    VARCHAR(50)   NULL,
     preceding_visit_occurrence_id INTEGER       NULL,
     PRIMARY KEY (visit_occurrence_id)
+);
+
+-- 3b. VISIT_DETAIL
+CREATE TABLE IF NOT EXISTS visit_detail (
+    visit_detail_id                INTEGER       NOT NULL,
+    person_id                      INTEGER       NOT NULL,
+    visit_detail_concept_id        INTEGER       NOT NULL,
+    visit_detail_start_date        DATE          NOT NULL,
+    visit_detail_start_datetime    DATETIME      NULL,
+    visit_detail_end_date          DATE          NOT NULL,
+    visit_detail_end_datetime      DATETIME      NULL,
+    visit_detail_type_concept_id   INTEGER       NOT NULL,
+    provider_id                    INTEGER       NULL,
+    care_site_id                   INTEGER       NULL,
+    visit_detail_source_value      VARCHAR(50)   NULL,
+    visit_detail_source_concept_id INTEGER       NULL,
+    admitted_from_concept_id       INTEGER       NULL,
+    admitted_from_source_value     VARCHAR(50)   NULL,
+    discharged_to_source_value     VARCHAR(50)   NULL,
+    discharged_to_concept_id       INTEGER       NULL,
+    preceding_visit_detail_id      INTEGER       NULL,
+    parent_visit_detail_id         INTEGER       NULL,
+    visit_occurrence_id            INTEGER       NOT NULL,
+    PRIMARY KEY (visit_detail_id)
 );
 
 -- 4. CONDITION_OCCURRENCE
@@ -267,7 +299,7 @@ CREATE TABLE IF NOT EXISTS drug_exposure (
     refills                       INTEGER       NULL,
     quantity                      FLOAT         NULL,
     days_supply                   INTEGER       NULL,
-    sig                           VARCHAR(1000) NULL,
+    sig                           TEXT          NULL,
     route_concept_id              INTEGER       NULL,
     lot_number                    VARCHAR(50)   NULL,
     provider_id                   INTEGER       NULL,
@@ -301,6 +333,7 @@ CREATE TABLE IF NOT EXISTS cdm_source (
     source_release_date            DATE          NOT NULL,
     cdm_release_date               DATE          NOT NULL,
     cdm_version                    VARCHAR(10)   NULL,
+    cdm_version_concept_id         INTEGER       NULL,
     vocabulary_version             VARCHAR(20)   NULL,
     PRIMARY KEY (cdm_source_name)
 );
@@ -353,7 +386,58 @@ CREATE TABLE IF NOT EXISTS provider (
     PRIMARY KEY (provider_id)
 );
 
--- ── Clinical Event Tables ────────────────────────────────────────────────────────
+-- ── Health Economics Tables ────────────────────────────────────────────────────
+
+-- 20. PAYER_PLAN_PERIOD
+CREATE TABLE IF NOT EXISTS payer_plan_period (
+    payer_plan_period_id          INTEGER       NOT NULL,
+    person_id                     INTEGER       NOT NULL,
+    payer_plan_period_start_date  DATE          NOT NULL,
+    payer_plan_period_end_date    DATE          NOT NULL,
+    payer_concept_id              INTEGER       NULL,
+    payer_source_value            VARCHAR(50)   NULL,
+    payer_source_concept_id       INTEGER       NULL,
+    plan_concept_id               INTEGER       NULL,
+    plan_source_value             VARCHAR(50)   NULL,
+    plan_source_concept_id        INTEGER       NULL,
+    sponsor_concept_id            INTEGER       NULL,
+    sponsor_source_value          VARCHAR(50)   NULL,
+    sponsor_source_concept_id     INTEGER       NULL,
+    family_source_value           VARCHAR(50)   NULL,
+    stop_reason_concept_id        INTEGER       NULL,
+    stop_reason_source_value      VARCHAR(50)   NULL,
+    stop_reason_source_concept_id INTEGER       NULL,
+    PRIMARY KEY (payer_plan_period_id)
+);
+
+-- 21. COST
+CREATE TABLE IF NOT EXISTS cost (
+    cost_id                       INTEGER       NOT NULL,
+    cost_event_id                 INTEGER       NOT NULL,
+    cost_domain_id                VARCHAR(20)   NOT NULL,
+    cost_type_concept_id          INTEGER       NOT NULL,
+    currency_concept_id           INTEGER       NULL,
+    total_charge                  FLOAT         NULL,
+    total_cost                    FLOAT         NULL,
+    total_paid                    FLOAT         NULL,
+    paid_by_payer                 FLOAT         NULL,
+    paid_by_patient               FLOAT         NULL,
+    paid_patient_copay            FLOAT         NULL,
+    paid_patient_coinsurance      FLOAT         NULL,
+    paid_patient_deductible       FLOAT         NULL,
+    paid_by_primary               FLOAT         NULL,
+    paid_ingredient_cost          FLOAT         NULL,
+    paid_dispensing_fee           FLOAT         NULL,
+    payer_plan_period_id          INTEGER       NULL,
+    amount_allowed                FLOAT         NULL,
+    revenue_code_concept_id       INTEGER       NULL,
+    revenue_code_source_value     VARCHAR(50)   NULL,
+    drg_concept_id                INTEGER       NULL,
+    drg_source_value              VARCHAR(3)    NULL,
+    PRIMARY KEY (cost_id)
+);
+
+-- ── Clinical Event Tables
 
 -- 11. MEASUREMENT
 CREATE TABLE IF NOT EXISTS measurement (
@@ -378,7 +462,7 @@ CREATE TABLE IF NOT EXISTS measurement (
     unit_source_value             VARCHAR(50)   NULL,
     unit_source_concept_id        INTEGER       NULL,
     value_source_value            VARCHAR(50)   NULL,
-    measurement_event_id          INTEGER       NULL,
+    measurement_event_id          BIGINT        NULL,
     meas_event_field_concept_id   INTEGER       NULL,
     PRIMARY KEY (measurement_id)
 );
@@ -425,7 +509,7 @@ CREATE TABLE IF NOT EXISTS observation (
     unit_source_value             VARCHAR(50)   NULL,
     qualifier_source_value        VARCHAR(50)   NULL,
     value_source_value            VARCHAR(50)   NULL,
-    observation_event_id          INTEGER       NULL,
+    observation_event_id          BIGINT        NULL,
     obs_event_field_concept_id    INTEGER       NULL,
     PRIMARY KEY (observation_id)
 );
@@ -484,7 +568,7 @@ CREATE TABLE IF NOT EXISTS note (
     visit_occurrence_id           INTEGER       NULL,
     visit_detail_id               INTEGER       NULL,
     note_source_value             VARCHAR(50)   NULL,
-    note_event_id                 INTEGER       NULL,
+    note_event_id                 BIGINT        NULL,
     note_event_field_concept_id   INTEGER       NULL,
     PRIMARY KEY (note_id)
 );
@@ -495,7 +579,7 @@ CREATE TABLE IF NOT EXISTS note_nlp (
     note_id                       INTEGER       NOT NULL,
     section_concept_id            INTEGER       NULL,
     snippet                       VARCHAR(250)  NULL,
-    offset                        VARCHAR(50)   NULL,
+    "offset"                      VARCHAR(50)   NULL,
     lexical_variant               VARCHAR(250)  NOT NULL,
     note_nlp_concept_id           INTEGER       NULL,
     note_nlp_source_concept_id    INTEGER       NULL,
@@ -504,11 +588,39 @@ CREATE TABLE IF NOT EXISTS note_nlp (
     nlp_datetime                  DATETIME      NULL,
     term_exists                   VARCHAR(1)    NULL,
     term_temporal                 VARCHAR(50)   NULL,
-    term_modifiers                VARCHAR(2000) NULL,
-    PRIMARY KEY (note_nlp_id)
+    term_modifiers                VARCHAR(2000) NULL
 );
 
--- ── ETL / Map Tables ─────────────────────────────────────────────────────────────
+-- 18. SPECIMEN
+CREATE TABLE IF NOT EXISTS specimen (
+    specimen_id                   INTEGER       NOT NULL,
+    person_id                     INTEGER       NOT NULL,
+    specimen_concept_id           INTEGER       NOT NULL,
+    specimen_type_concept_id      INTEGER       NOT NULL,
+    specimen_date                 DATE          NOT NULL,
+    specimen_datetime             DATETIME      NULL,
+    quantity                      FLOAT         NULL,
+    unit_concept_id               INTEGER       NULL,
+    anatomic_site_concept_id      INTEGER       NULL,
+    disease_status_concept_id     INTEGER       NULL,
+    specimen_source_id            VARCHAR(50)   NULL,
+    specimen_source_value         VARCHAR(50)   NULL,
+    unit_source_value             VARCHAR(50)   NULL,
+    anatomic_site_source_value    VARCHAR(50)   NULL,
+    disease_status_source_value   VARCHAR(50)   NULL,
+    PRIMARY KEY (specimen_id)
+);
+
+-- 19. FACT_RELATIONSHIP  (no PK per spec)
+CREATE TABLE IF NOT EXISTS fact_relationship (
+    domain_concept_id_1           INTEGER       NOT NULL,
+    fact_id_1                     INTEGER       NOT NULL,
+    domain_concept_id_2           INTEGER       NOT NULL,
+    fact_id_2                     INTEGER       NOT NULL,
+    relationship_concept_id       INTEGER       NOT NULL
+);
+
+-- ── ETL / Map Tables
 
 -- 18. SOURCE_TO_CONCEPT_MAP
 CREATE TABLE IF NOT EXISTS source_to_concept_map (
@@ -527,7 +639,7 @@ CREATE TABLE IF NOT EXISTS source_to_concept_map (
 
 -- ── Derived / Era Tables ─────────────────────────────────────────────────────────
 
--- 19. DRUG_ERA
+-- 22. DRUG_ERA
 CREATE TABLE IF NOT EXISTS drug_era (
     drug_era_id                   INTEGER       NOT NULL,
     person_id                     INTEGER       NOT NULL,
@@ -539,7 +651,19 @@ CREATE TABLE IF NOT EXISTS drug_era (
     PRIMARY KEY (drug_era_id)
 );
 
--- 20. CONDITION_ERA
+-- 23. DOSE_ERA
+CREATE TABLE IF NOT EXISTS dose_era (
+    dose_era_id                   INTEGER       NOT NULL,
+    person_id                     INTEGER       NOT NULL,
+    drug_concept_id               INTEGER       NOT NULL,
+    unit_concept_id               INTEGER       NOT NULL,
+    dose_value                    FLOAT         NOT NULL,
+    dose_era_start_date           DATE          NOT NULL,
+    dose_era_end_date             DATE          NOT NULL,
+    PRIMARY KEY (dose_era_id)
+);
+
+-- 24. CONDITION_ERA
 CREATE TABLE IF NOT EXISTS condition_era (
     condition_era_id              INTEGER       NOT NULL,
     person_id                     INTEGER       NOT NULL,
@@ -550,7 +674,58 @@ CREATE TABLE IF NOT EXISTS condition_era (
     PRIMARY KEY (condition_era_id)
 );
 
--- ── Indexes ──────────────────────────────────────────────────────────────────────
+-- ── Episode Tables (new in CDM 5.4) ─────────────────────────────────────────────
+
+-- 25. EPISODE
+CREATE TABLE IF NOT EXISTS episode (
+    episode_id                    INTEGER       NOT NULL,
+    person_id                     INTEGER       NOT NULL,
+    episode_concept_id            INTEGER       NOT NULL,
+    episode_start_date            DATE          NOT NULL,
+    episode_start_datetime        DATETIME      NULL,
+    episode_end_date              DATE          NULL,
+    episode_end_datetime          DATETIME      NULL,
+    episode_parent_id             INTEGER       NULL,
+    episode_number                INTEGER       NULL,
+    episode_object_concept_id     INTEGER       NOT NULL,
+    episode_type_concept_id       INTEGER       NOT NULL,
+    episode_source_value          VARCHAR(50)   NULL,
+    episode_source_concept_id     INTEGER       NULL,
+    PRIMARY KEY (episode_id)
+);
+
+-- 26. EPISODE_EVENT  (no PK per spec)
+CREATE TABLE IF NOT EXISTS episode_event (
+    episode_id                    INTEGER       NOT NULL,
+    event_id                      INTEGER       NOT NULL,
+    episode_event_field_concept_id INTEGER      NOT NULL
+);
+
+-- ── Metadata / Cohort ──────────────────────────────────────────────────────────
+
+-- 27. METADATA
+CREATE TABLE IF NOT EXISTS metadata (
+    metadata_id                   INTEGER       NOT NULL,
+    metadata_concept_id           INTEGER       NOT NULL,
+    metadata_type_concept_id      INTEGER       NOT NULL,
+    name                          VARCHAR(250)  NOT NULL,
+    value_as_string               VARCHAR(250)  NULL,
+    value_as_concept_id           INTEGER       NULL,
+    value_as_number               FLOAT         NULL,
+    metadata_date                 DATE          NULL,
+    metadata_datetime             DATETIME      NULL,
+    PRIMARY KEY (metadata_id)
+);
+
+-- 28. COHORT  (no PK per spec; all four columns form the natural key)
+CREATE TABLE IF NOT EXISTS cohort (
+    cohort_definition_id          INTEGER       NOT NULL,
+    subject_id                    INTEGER       NOT NULL,
+    cohort_start_date             DATE          NOT NULL,
+    cohort_end_date               DATE          NOT NULL
+);
+
+-- ── Indexes
 -- observation_period
 CREATE INDEX IF NOT EXISTS idx_obs_period_person      ON observation_period    ( person_id );
 -- visit_occurrence
@@ -587,6 +762,31 @@ CREATE INDEX IF NOT EXISTS idx_drug_era_concept       ON drug_era              (
 -- condition_era
 CREATE INDEX IF NOT EXISTS idx_cond_era_person        ON condition_era         ( person_id );
 CREATE INDEX IF NOT EXISTS idx_cond_era_concept       ON condition_era         ( condition_concept_id );
+-- visit_detail
+CREATE INDEX IF NOT EXISTS idx_visit_detail_person    ON visit_detail          ( person_id );
+CREATE INDEX IF NOT EXISTS idx_visit_detail_visit     ON visit_detail          ( visit_occurrence_id );
+-- specimen
+CREATE INDEX IF NOT EXISTS idx_specimen_person        ON specimen              ( person_id );
+-- fact_relationship
+CREATE INDEX IF NOT EXISTS idx_fact_rel_1             ON fact_relationship     ( domain_concept_id_1, fact_id_1 );
+CREATE INDEX IF NOT EXISTS idx_fact_rel_2             ON fact_relationship     ( domain_concept_id_2, fact_id_2 );
+-- payer_plan_period
+CREATE INDEX IF NOT EXISTS idx_payer_person           ON payer_plan_period     ( person_id );
+-- cost
+CREATE INDEX IF NOT EXISTS idx_cost_event             ON cost                  ( cost_event_id, cost_domain_id );
+-- dose_era
+CREATE INDEX IF NOT EXISTS idx_dose_era_person        ON dose_era              ( person_id );
+CREATE INDEX IF NOT EXISTS idx_dose_era_concept       ON dose_era              ( drug_concept_id );
+-- episode
+CREATE INDEX IF NOT EXISTS idx_episode_person         ON episode               ( person_id );
+CREATE INDEX IF NOT EXISTS idx_episode_concept        ON episode               ( episode_concept_id );
+-- episode_event
+CREATE INDEX IF NOT EXISTS idx_episode_event          ON episode_event         ( episode_id );
+-- metadata
+CREATE INDEX IF NOT EXISTS idx_metadata_concept       ON metadata              ( metadata_concept_id );
+-- cohort
+CREATE INDEX IF NOT EXISTS idx_cohort_subject         ON cohort                ( subject_id );
+CREATE INDEX IF NOT EXISTS idx_cohort_def             ON cohort                ( cohort_definition_id );
     """.replace( "DATETIME", adapter.datetime_type ) ;
     exec_multi_sql( conn, adapter, sql ) ;
 
